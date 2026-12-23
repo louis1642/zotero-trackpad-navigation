@@ -52,6 +52,7 @@ function makeSwipe(direction) {
 
 function createHarness() {
   const registered = [];
+  const tabObservers = new Map();
   const readers = [];
   const errors = [];
   const Zotero = {
@@ -61,8 +62,21 @@ function createHarness() {
     logError(error) {
       errors.push(error);
     },
+    Notifier: {
+      registerObserver(observer, types, id) {
+        assert.deepEqual(Array.from(types), ["tab"]);
+        tabObservers.set(id, observer);
+        return id;
+      },
+      unregisterObserver(id) {
+        tabObservers.delete(id);
+      }
+    },
     Reader: {
       _readers: readers,
+      getByTabID(tabID) {
+        return readers.find(reader => reader.tabID === tabID);
+      },
       registerEventListener(type, handler, pluginID) {
         registered.push({ type, handler, pluginID });
       },
@@ -83,7 +97,7 @@ function createHarness() {
   const context = vm.createContext({ Zotero, Error, Boolean, Map, Set, Promise });
   const source = fs.readFileSync(path.join(__dirname, "..", "bootstrap.js"), "utf8");
   vm.runInContext(source, context, { filename: "bootstrap.js" });
-  return { context, Zotero, readers, registered, errors };
+  return { context, Zotero, readers, registered, tabObservers, errors };
 }
 
 function createReader({ selected = true, back = true, forward = true } = {}) {
@@ -182,12 +196,32 @@ async function main() {
   assert.equal(emptyMayStart.allowedDirections, 0);
   assert.equal(emptyMayStart.defaultPrevented, false);
 
+  // Zotero 11 swaps the frame loader into a new window without rerendering
+  // the reader. Use the same iframe window and a new chrome window and tab.
+  const destination = new MockWindow();
+  destination.Zotero_Tabs = { selectedID: "moved-tab" };
+  active.reader._window = destination;
+  active.reader.tabID = "moved-tab";
+  active.outerWindow.dispatch("MozSwipeGesture", makeSwipe(4));
+  assert.deepEqual(active.counts(), { back: 2, forward: 1 });
+
+  const [tabObserver] = harness.tabObservers.values();
+  tabObserver.notify("select", "tab", ["moved-tab"]);
+  assert.equal(active.outerWindow.listenerCount("MozSwipeGesture"), 0);
+  assert.equal(active.eventWindow.listenerCount("MozSwipeGesture"), 1);
+  assert.equal(active.eventWindow.listenerCount("unload"), 1);
+  assert.equal(destination.listenerCount("MozSwipeGesture"), 1);
+  destination.dispatch("MozSwipeGesture", makeSwipe(4));
+  assert.deepEqual(active.counts(), { back: 3, forward: 1 });
+
   harness.context.shutdown();
   assert.equal(active.eventWindow.listenerCount("MozSwipeGesture"), 0);
   assert.equal(active.outerWindow.listenerCount("MozSwipeGesture"), 0);
   assert.equal(inactive.eventWindow.listenerCount("MozSwipeGesture"), 0);
   assert.equal(empty.eventWindow.listenerCount("MozSwipeGesture"), 0);
+  assert.equal(destination.listenerCount("MozSwipeGesture"), 0);
   assert.equal(harness.registered.length, 0);
+  assert.equal(harness.tabObservers.size, 0);
   assert.equal(harness.errors.length, 0);
 
   // Re-enable installs exactly one new listener.

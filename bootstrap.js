@@ -7,6 +7,7 @@ const LOG_PREFIX = "[TrackpadNavigation]";
 // every listener even when a reader remains open.
 let readerRegistrations = new Map();
 let renderToolbarHandler = null;
+let tabObserverID = null;
 let running = false;
 
 function log(message) {
@@ -19,7 +20,7 @@ function reportError(error) {
 
 /**
  * These are Zotero's semantic reader-history operations, not page changes and
- * not a plugin-owned history. In Zotero 10.0.1–10.0.9 they are the same
+ * not a plugin-owned history. In Zotero 10 and 11 they are the same
  * operations called by Reader's Cmd-[ / Cmd-Left and Cmd-] / Cmd-Right handler:
  * resource/reader/reader.js, KeyboardManager.handleKeyDown(), which calls
  * this._reader.navigateBack()/navigateForward(). The Zotero ReaderInstance
@@ -42,6 +43,9 @@ function isCurrentReader(reader, eventWindow, event) {
   // or on the owning chrome window. For the latter, only claim a gesture whose
   // target/pointer is actually over this reader's iframe.
   if (eventWindow !== reader._iframeWindow) {
+    if (eventWindow !== reader._window) {
+      return false;
+    }
     const frame = reader._iframe;
     const target = event.originalTarget || event.target;
     const isOverReader = target === frame
@@ -67,12 +71,13 @@ function canNavigate(reader, direction) {
 }
 
 function initializeReader(reader) {
-  if (!running || !reader?._iframeWindow) {
+  const iframeWindow = reader?._iframeWindow;
+  if (!running || !iframeWindow || reader._isTabClosed) {
     return;
   }
 
   const eventWindows = [...new Set([
-    reader._iframeWindow,
+    iframeWindow,
     reader._window
   ].filter(Boolean))];
   const previous = readerRegistrations.get(reader);
@@ -99,7 +104,7 @@ function initializeReader(reader) {
       return;
     }
 
-    // Firefox 140's SimpleGestureEvent contract requires both the bitmask and
+    // Gecko's SimpleGestureEvent contract requires both the bitmask and
     // preventDefault() at MayStart to opt into a native swipe. In an LTR UI,
     // Gecko's DIRECTION_LEFT is the history-back/content direction produced by
     // a physical left-to-right trackpad swipe; DIRECTION_RIGHT is forward.
@@ -138,7 +143,7 @@ function initializeReader(reader) {
       eventWindow.removeEventListener("MozSwipeGestureMayStart", handleSwipeMayStart, true);
       eventWindow.removeEventListener("MozSwipeGesture", handleSwipeCompleted, true);
     }
-    reader._iframeWindow?.removeEventListener("unload", handleUnload, true);
+    iframeWindow.removeEventListener("unload", handleUnload, true);
     if (readerRegistrations.get(reader) === registration) {
       readerRegistrations.delete(reader);
     }
@@ -154,7 +159,7 @@ function initializeReader(reader) {
     eventWindow.addEventListener("MozSwipeGestureMayStart", handleSwipeMayStart, true);
     eventWindow.addEventListener("MozSwipeGesture", handleSwipeCompleted, true);
   }
-  reader._iframeWindow.addEventListener("unload", handleUnload, true);
+  iframeWindow.addEventListener("unload", handleUnload, true);
   log(`reader initialized (${reader.type || "unknown"}, ${eventWindows.length} event windows)`);
 }
 
@@ -184,6 +189,19 @@ async function startup({ id }) {
     id || PLUGIN_ID
   );
 
+  // Zotero 11 preserves the reader document when moving a tab and selects it
+  // in the destination window. Refresh its listeners even without a render.
+  tabObserverID = Zotero.Notifier.registerObserver({
+    notify(event, _type, [tabID]) {
+      if (event === "select") {
+        const reader = Zotero.Reader.getByTabID(tabID);
+        if (readerRegistrations.has(reader)) {
+          initializeReader(reader);
+        }
+      }
+    }
+  }, ["tab"], PLUGIN_ID);
+
   // renderToolbar covers readers opened later. This covers restored/already
   // open readers when the plugin is installed or re-enabled at runtime.
   for (const reader of Zotero.Reader._readers) {
@@ -194,6 +212,11 @@ async function startup({ id }) {
 
 function shutdown() {
   running = false;
+
+  if (tabObserverID !== null) {
+    Zotero.Notifier.unregisterObserver(tabObserverID);
+    tabObserverID = null;
+  }
 
   // Zotero also removes listeners registered with a plugin ID during plugin
   // shutdown. Explicitly unregistering makes reload cleanup deterministic.

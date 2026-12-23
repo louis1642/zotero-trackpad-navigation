@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.6 - 2026-12-23
+
+- Add support for Zotero 11.
+- Keep swipe navigation working when a reader tab moves between windows.
+
 ## 1.0.5 - 2026-11-16
 
 - Add Zotero 10.0.9 to the supported version range.
